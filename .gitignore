@@ -1,0 +1,10 @@
+# Binaries
+/defguardproxy
+*.exe
+*.out
+
+# Local state / configs
+profile.json
+proxy.conf
+*.conf
+.DS_Store
