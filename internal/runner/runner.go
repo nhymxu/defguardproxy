@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/nhymxu/defguardproxy/internal/mfa"
 	"github.com/nhymxu/defguardproxy/internal/profile"
 	"github.com/windtf/wireproxy"
 	"golang.zx2c4.com/wireguard/device"
@@ -30,19 +31,20 @@ type Options struct {
 // BuildWireProxyConfig generates a temporary wireproxy INI file combining the
 // enrolled DefGuard profile and any user-provided proxy/tunnel sections, then
 // parses it via wireproxy.ParseConfig so all wireproxy features work identically.
-func BuildWireProxyConfig(opts Options) (*wireproxy.Configuration, string, error) {
+// It also returns the DefGuard MFA configuration (nil when MFA is disabled).
+func BuildWireProxyConfig(opts Options) (*wireproxy.Configuration, *mfa.Config, string, error) {
 	loc, err := opts.Profile.SelectLocation(opts.LocationID)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
 	if len(loc.Address) == 0 {
-		return nil, "", fmt.Errorf("location %d has no assigned address", loc.ID)
+		return nil, nil, "", fmt.Errorf("location %d has no assigned address", loc.ID)
 	}
 	if loc.GatewayPubKey == "" {
-		return nil, "", fmt.Errorf("location %d has no gateway public key", loc.ID)
+		return nil, nil, "", fmt.Errorf("location %d has no gateway public key", loc.ID)
 	}
 	if loc.Endpoint == "" {
-		return nil, "", fmt.Errorf("location %d has no endpoint", loc.ID)
+		return nil, nil, "", fmt.Errorf("location %d has no endpoint", loc.ID)
 	}
 
 	keepAlive := opts.KeepAlive
@@ -70,42 +72,48 @@ func BuildWireProxyConfig(opts Options) (*wireproxy.Configuration, string, error
 	}
 	fmt.Fprintf(&b, "PersistentKeepalive = %d\n", keepAlive)
 
+	var mfaCfg *mfa.Config
 	useMFA := !opts.NoMFA && (loc.MFAEnabled || opts.MFAMethod != "" || opts.Profile.MFAMethod != "")
 	if useMFA {
-		method := opts.MFAMethod
-		if method == "" {
-			method = opts.Profile.MFAMethod
+		methodName := opts.MFAMethod
+		if methodName == "" {
+			methodName = opts.Profile.MFAMethod
 		}
-		if method == "" {
-			method = "TOTP"
+		if methodName == "" {
+			methodName = "TOTP"
+		}
+		method, err := mfa.ParseMethod(methodName)
+		if err != nil {
+			return nil, nil, "", err
+		}
+		methods, err := mfa.ParseMethods(opts.Profile.MFAMethods)
+		if err != nil {
+			return nil, nil, "", err
 		}
 		contract := opts.Profile.MFAContract
 		if contract == "" {
 			contract = "auto"
 		}
-		b.WriteString("\n[DefGuard]\n")
-		fmt.Fprintf(&b, "URL = %s\n", opts.Profile.EdgeURL)
-		fmt.Fprintf(&b, "LocationID = %d\n", loc.ID)
-		fmt.Fprintf(&b, "Method = %s\n", strings.ToUpper(method))
-		fmt.Fprintf(&b, "Contract = %s\n", contract)
-		if opts.Profile.MFAMethods != "" {
-			fmt.Fprintf(&b, "Methods = %s\n", opts.Profile.MFAMethods)
-		}
+		var totpSecret string
 		if opts.Profile.TOTPSecretEnv != "" {
-			fmt.Fprintf(&b, "TotpSecret = $%s\n", opts.Profile.TOTPSecretEnv)
+			totpSecret = os.Getenv(opts.Profile.TOTPSecretEnv)
 		}
-		if opts.Profile.ReauthInterval > 0 {
-			fmt.Fprintf(&b, "ReauthInterval = %d\n", opts.Profile.ReauthInterval)
-		}
-		if opts.Profile.InsecureTLS {
-			b.WriteString("InsecureSkipVerify = true\n")
+		mfaCfg = &mfa.Config{
+			URL:                opts.Profile.EdgeURL,
+			LocationID:         loc.ID,
+			Method:             method,
+			Methods:            methods,
+			Contract:           contract,
+			TotpSecret:         totpSecret,
+			InsecureSkipVerify: opts.Profile.InsecureTLS,
+			ReauthInterval:     opts.Profile.ReauthInterval,
 		}
 	}
 
 	if opts.ProxyConfig != "" {
 		extra, err := os.ReadFile(opts.ProxyConfig)
 		if err != nil {
-			return nil, "", fmt.Errorf("read proxy config: %w", err)
+			return nil, nil, "", fmt.Errorf("read proxy config: %w", err)
 		}
 		b.WriteString("\n")
 		b.Write(extra)
@@ -121,32 +129,33 @@ func BuildWireProxyConfig(opts Options) (*wireproxy.Configuration, string, error
 
 	tmpDir, err := os.MkdirTemp("", "defguardproxy-*")
 	if err != nil {
-		return nil, "", fmt.Errorf("create temp config dir: %w", err)
+		return nil, nil, "", fmt.Errorf("create temp config dir: %w", err)
 	}
 	tmpPath := filepath.Join(tmpDir, "wireproxy.conf")
 	if err := os.WriteFile(tmpPath, []byte(b.String()), 0o600); err != nil {
 		_ = os.RemoveAll(tmpDir)
-		return nil, "", fmt.Errorf("write temp config: %w", err)
+		return nil, nil, "", fmt.Errorf("write temp config: %w", err)
 	}
 
 	conf, err := wireproxy.ParseConfig(tmpPath)
 	if err != nil {
 		_ = os.RemoveAll(tmpDir)
-		return nil, "", fmt.Errorf("parse generated wireproxy config: %w", err)
+		return nil, nil, "", fmt.Errorf("parse generated wireproxy config: %w", err)
 	}
-	return conf, tmpDir, nil
+	return conf, mfaCfg, tmpDir, nil
 }
 
 // Run performs MFA (if enabled), starts the userspace WireGuard tunnel, launches
 // all configured proxy/tunnel routines, and blocks until SIGINT/SIGTERM.
 func Run(opts Options) error {
-	conf, tmpDir, err := BuildWireProxyConfig(opts)
+	conf, mfaCfg, tmpDir, err := BuildWireProxyConfig(opts)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
-	if err := wireproxy.ApplyDefGuardMFA(conf, wireproxy.DefGuardOptions{}); err != nil {
+	mfaSession, err := mfa.Apply(mfaCfg, conf, mfa.Options{})
+	if err != nil {
 		return fmt.Errorf("defguard MFA: %w", err)
 	}
 
@@ -160,7 +169,9 @@ func Run(opts Options) error {
 	}
 	defer tun.Dev.Close()
 
-	conf.StartDefGuardReauth(tun)
+	if mfaSession != nil && len(conf.Device.Peers) > 0 {
+		mfaSession.StartReauth(tun, conf.Device.Peers[0].PublicKey)
+	}
 
 	for _, spawner := range conf.Routines {
 		go spawner.SpawnRoutine(tun)

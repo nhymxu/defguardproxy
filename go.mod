@@ -20,4 +20,4 @@ require (
 	gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c // indirect
 )
 
-replace github.com/windtf/wireproxy => ../wireproxy
+replace github.com/windtf/wireproxy => github.com/nhymxu/wireproxy v0.0.0-20261116004624-e00074911d2e
