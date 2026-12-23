@@ -1,0 +1,61 @@
+name: Sync wireproxy
+
+on:
+  schedule:
+    - cron: "0 3 * * 1" # weekly on Monday 03:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    name: Sync fork and bump go.mod
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Sync nhymxu/wireproxy master with upstream
+        env:
+          GH_TOKEN: ${{ secrets.WIREPROXY_SYNC_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::Missing secret WIREPROXY_SYNC_TOKEN (fine-grained PAT with contents:write on nhymxu/wireproxy)"
+            exit 1
+          fi
+          gh repo sync nhymxu/wireproxy --branch master
+
+      - name: Checkout defguardproxy
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+
+      - name: Bump nhymxu/wireproxy replace target
+        id: bump
+        run: |
+          go mod edit -replace github.com/windtf/wireproxy=github.com/nhymxu/wireproxy@master
+          go mod tidy
+          if git diff --quiet -- go.mod go.sum; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run tests
+        if: steps.bump.outputs.changed == 'true'
+        run: go test -v ./...
+
+      - name: Open PR with updated wireproxy pin
+        if: steps.bump.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          branch: chore/bump-wireproxy
+          commit-message: "chore: bump nhymxu/wireproxy master pin"
+          title: "chore: bump nhymxu/wireproxy master pin"
+          body: |
+            Automated bump after syncing `nhymxu/wireproxy` (`master`) with `windtf/wireproxy`.
+          labels: dependencies
