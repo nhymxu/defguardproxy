@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"strings"
 
 	"github.com/nhymxu/defguardproxy/internal/enroll"
@@ -11,7 +12,17 @@ import (
 	"github.com/nhymxu/defguardproxy/internal/runner"
 )
 
-var version = "0.1.0"
+var version = "dev"
+
+func getVersion() string {
+	if version != "" && version != "dev" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return "dev"
+}
 
 func main() {
 	if len(os.Args) < 2 {
@@ -28,7 +39,7 @@ func main() {
 	case "status":
 		err = cmdStatus(os.Args[2:])
 	case "version", "-v", "--version":
-		fmt.Printf("defguardproxy %s\n", version)
+		fmt.Printf("defguardproxy %s\n", getVersion())
 		return
 	case "help", "-h", "--help":
 		usage()
