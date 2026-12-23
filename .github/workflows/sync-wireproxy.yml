@@ -36,8 +36,12 @@ jobs:
       - name: Bump nhymxu/wireproxy replace target
         id: bump
         run: |
+          old_ver=$(awk '$1 == "replace" && $2 == "github.com/windtf/wireproxy" && $3 == "=>" && $4 == "github.com/nhymxu/wireproxy" { print $5 }' go.mod)
           go mod edit -replace github.com/windtf/wireproxy=github.com/nhymxu/wireproxy@master
           go mod tidy
+          new_ver=$(awk '$1 == "replace" && $2 == "github.com/windtf/wireproxy" && $3 == "=>" && $4 == "github.com/nhymxu/wireproxy" { print $5 }' go.mod)
+          echo "old_ver=${old_ver}" >> "$GITHUB_OUTPUT"
+          echo "new_ver=${new_ver}" >> "$GITHUB_OUTPUT"
           if git diff --quiet -- go.mod go.sum; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
@@ -48,6 +52,49 @@ jobs:
         if: steps.bump.outputs.changed == 'true'
         run: go test -v ./...
 
+      - name: Build PR body with wireproxy changelog
+        if: steps.bump.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.WIREPROXY_SYNC_TOKEN }}
+          OLD_VER: ${{ steps.bump.outputs.old_ver }}
+          NEW_VER: ${{ steps.bump.outputs.new_ver }}
+        run: |
+          body_file="${RUNNER_TEMP}/pr-body.md"
+          old_ref=$(printf '%s\n' "$OLD_VER" | sed -E 's/^v.+[.-][0-9]{14}-([0-9a-f]+)(\+incompatible)?$/\1/')
+          new_ref=$(printf '%s\n' "$NEW_VER" | sed -E 's/^v.+[.-][0-9]{14}-([0-9a-f]+)(\+incompatible)?$/\1/')
+
+          {
+            if [ -n "$old_ref" ] && [ -n "$new_ref" ] && [ "$old_ref" != "$new_ref" ]; then
+              compare_url="https://github.com/nhymxu/wireproxy/compare/${old_ref}...${new_ref}"
+              echo "Bumps [nhymxu/wireproxy](https://github.com/nhymxu/wireproxy) from \`${old_ref}\` to \`${new_ref}\` (synced with \`windtf/wireproxy\`)."
+              echo ""
+              echo "<details>"
+              echo "<summary>Commits</summary>"
+              echo "<ul>"
+              if compare_json=$(gh api "repos/nhymxu/wireproxy/compare/${old_ref}...${new_ref}" 2>/dev/null); then
+                printf '%s' "$compare_json" | jq -r --arg compare_url "$compare_url" '
+                  (.commits // []) as $commits |
+                  ($commits | reverse | .[0:10] | .[] |
+                    "<li><a href=\"\(.html_url)\"><code>\(.sha[0:7])</code></a> \(.commit.message | split("\n")[0] | @html)</li>"
+                  ),
+                  (if ($commits | length) > 10 then
+                    "<li>Additional commits viewable in <a href=\"\($compare_url)\">compare view</a></li>"
+                  else
+                    "<li>See full diff in <a href=\"\($compare_url)\">compare view</a></li>"
+                  end)
+                '
+              else
+                echo "<li>Unable to load commit list from GitHub API; view changes in <a href=\"${compare_url}\">compare view</a></li>"
+              fi
+              echo "</ul>"
+              echo "</details>"
+            else
+              echo "Automated bump after syncing \`nhymxu/wireproxy\` (\`master\`) with \`windtf/wireproxy\`."
+            fi
+          } > "$body_file"
+
+          cat "$body_file" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Open PR with updated wireproxy pin
         if: steps.bump.outputs.changed == 'true'
         uses: peter-evans/create-pull-request@v8
@@ -56,6 +103,5 @@ jobs:
           branch: chore/bump-wireproxy
           commit-message: "chore: bump nhymxu/wireproxy master pin"
           title: "chore: bump nhymxu/wireproxy master pin"
-          body: |
-            Automated bump after syncing `nhymxu/wireproxy` (`master`) with `windtf/wireproxy`.
+          body-path: ${{ runner.temp }}/pr-body.md
           labels: dependencies
