@@ -50,7 +50,7 @@ jobs:
 
       - name: Open PR with updated wireproxy pin
         if: steps.bump.outputs.changed == 'true'
-        uses: peter-evans/create-pull-request@v7
+        uses: peter-evans/create-pull-request@v8
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           branch: chore/bump-wireproxy
